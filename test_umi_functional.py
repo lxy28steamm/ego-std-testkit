@@ -4,10 +4,55 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch,Mock
 from mcap.writer import Writer
-from umi_functional import run,validate_mcap
+from umi_functional import run,validate_mcap,wait_capture_ready,Client,ApiError
 import orangepi_inspection as engine
 
 class FunctionalTests(unittest.TestCase):
+    def test_http_error_keeps_device_reason(self):
+        import io
+        from urllib.error import HTTPError
+        api=Client('192.0.2.1')
+        api.opener=Mock()
+        api.opener.open.side_effect=HTTPError(api.base,409,'Conflict',{},io.BytesIO(
+            json.dumps({'detail':{'code':'camera_serial_unavailable','message':'相机序列号不可用'}}).encode()))
+        with self.assertRaisesRegex(ApiError,'POST /api/v2/session/start: HTTP 409.*camera_serial_unavailable'):
+            api.call('/api/v2/session/start',{'command_id':'test'})
+
+    def readiness(self, ready=True):
+        return {'selection': {'enabled_devices': ['ego-lite-01']},
+                'storage': {'state': 'healthy', 'free_bytes': 100},
+                'session': {'state': 'idle', 'error_code': 'calibration_required'},
+                'devices': {'ego-lite-01': {'hardware_connected': ready,
+                            'pipeline_state': 'ready' if ready else 'inactive',
+                            'calibration_state': 'valid'}}}
+
+    def test_readiness_retries_and_keeps_evidence(self):
+        api=Mock(); api.call.side_effect=[self.readiness(False), self.readiness(), self.readiness()]
+        cancel=Mock(); cancel.is_set.return_value=False
+        samples=[]
+        result=wait_capture_ready(api,['ego-lite-01'],cancel,samples.append)
+        self.assertEqual(len(samples),3)
+        self.assertEqual(result['devices']['ego-lite-01']['pipeline_state'],'ready')
+        self.assertEqual(cancel.wait.call_count,2)
+
+    def test_readiness_timeout_reports_actual_fields(self):
+        api=Mock(); api.call.return_value=self.readiness(False)
+        cancel=Mock(); cancel.is_set.return_value=False
+        with self.assertRaisesRegex(RuntimeError,'hardware_connected.*pipeline_state'):
+            wait_capture_ready(api,['ego-lite-01'],cancel,lambda sample:None,timeout=0)
+
+    def test_readiness_never_waits_through_busy_storage_or_selection_change(self):
+        for field,value in [('session',{'state':'recording'}),
+                            ('storage',{'state':'fault','free_bytes':0}),
+                            ('selection',{'enabled_devices':['dex']})]:
+            with self.subTest(field=field):
+                health=self.readiness(False);health[field]=value
+                api=Mock();api.call.return_value=health
+                cancel=Mock();cancel.is_set.return_value=False
+                with self.assertRaises(RuntimeError):
+                    wait_capture_ready(api,['ego-lite-01'],cancel,lambda sample:None)
+                cancel.wait.assert_not_called()
+
     def test_busy_device_is_never_stopped_or_modified(self):
         api=Mock();api.call.return_value={'state':'recording','session_id':'other'}
         with tempfile.TemporaryDirectory() as tmp,patch('umi_functional.Client',return_value=api):

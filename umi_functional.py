@@ -14,6 +14,10 @@ class ButtonSessionChanged(RuntimeError):
 
 BUSY={'preparing','recording','stopping','finalizing'}
 
+class ApiError(RuntimeError):
+    pass
+
+
 class Client:
     def __init__(self,host,port=18000):
         self.base=f'http://{host}:{int(port)}'
@@ -21,8 +25,66 @@ class Client:
     def call(self,path,body=None,method=None,timeout=30):
         req=urllib.request.Request(self.base+path,data=json.dumps(body).encode() if body is not None else None,
             method=method or ('POST' if body is not None else 'GET'),headers={'Content-Type':'application/json'})
-        with self.opener.open(req,timeout=timeout) as response:
-            return json.load(response)
+        try:
+            with self.opener.open(req,timeout=timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                payload=json.loads(exc.read(16384))
+                detail=payload.get('detail',payload) if isinstance(payload,dict) else {}
+                if isinstance(detail,dict):
+                    detail='; '.join(str(detail[k]) for k in ('code','error_code','message','error_message','reason') if detail.get(k))
+                elif not isinstance(detail,str):
+                    detail=''
+            except (ValueError,UnicodeError):
+                detail=''
+            raise ApiError(f'{req.method} {path}: HTTP {exc.code}'+('；'+detail[:1500] if detail else '')) from exc
+
+
+def wait_capture_ready(api, targets, cancel, record_sample, timeout=10.0):
+    """Wait for transient device startup; never bypass storage/selection/session guards."""
+    deadline = time.monotonic() + timeout
+    stable_identity = None
+    stable_count = 0
+    while True:
+        if cancel.is_set():
+            raise RuntimeError('验收已取消')
+        health = api.call('/api/v2/health', timeout=8)
+        devices = health.get('devices') or {}
+        sample = {
+            'time': datetime.now().isoformat(),
+            'targets': {slot: {key: (devices.get(slot) or {}).get(key) for key in
+                ('hardware_connected', 'pipeline_state', 'calibration_state', 'pid', 'hardware_serial', 'error_code', 'error_message')}
+                for slot in targets},
+            'enabled_devices': (health.get('selection') or {}).get('enabled_devices'),
+            'storage': health.get('storage') or {},
+            'session': {key: (health.get('session') or {}).get(key) for key in
+                ('state', 'error_code', 'error_message')},
+        }
+        record_sample(sample)
+        if sample['session']['state'] in BUSY:
+            raise RuntimeError('设备已有采集任务，不启动测试也不停止现有采集')
+        storage = sample['storage']
+        free = storage.get('free_bytes')
+        if storage.get('state') != 'healthy' or not isinstance(free, (int, float)) or free <= 0:
+            raise RuntimeError('存储状态异常或剩余空间不可用，停止实采；请检查挂载与供电')
+        if set(sample['enabled_devices'] or []) != set(targets):
+            raise RuntimeError('实采目标与启用设备不一致；目标='+str(targets)+'；启用='+str(sample['enabled_devices']))
+        blocked = {slot: state for slot, state in sample['targets'].items()
+                   if state['hardware_connected'] is not True or state['pipeline_state'] != 'ready'}
+        identity=tuple((slot, state['pid'], state['hardware_serial']) for slot,state in sample['targets'].items())
+        if not blocked:
+            stable_count=stable_count+1 if identity==stable_identity else 1
+            stable_identity=identity
+            if stable_count>=2:
+                return health
+        else:
+            stable_count=0
+            stable_identity=None
+        if time.monotonic() >= deadline:
+            raise RuntimeError('等待设备就绪超时：'+json.dumps(blocked, ensure_ascii=False)+
+                               '；会话状态（可能包含历史错误）='+json.dumps(sample['session'], ensure_ascii=False))
+        cancel.wait(min(1.0, max(0.0, deadline-time.monotonic())))
 
 
 def validate_mcap(path):
@@ -116,18 +178,13 @@ def run(config,folder,cancel=None,log=lambda text:None):
         if not importlib.util.find_spec('mcap'): raise RuntimeError('缺少 MCAP 校验依赖，请先安装 mcap')
         current=api.call('/api/v2/session')
         if current.get('state') in BUSY: raise RuntimeError('设备已有采集任务，不启动测试也不停止现有采集')
-        health=api.call('/api/v2/health')
-        storage=health.get('storage') or {}
-        if storage.get('state') != 'healthy' or not isinstance(storage.get('free_bytes'), (int, float)) or storage['free_bytes'] <= 0:
-            raise RuntimeError('存储状态异常或剩余空间不可用，停止实采；请检查挂载与供电')
         from orangepi_profiles import stream_contract,required_hands
         targets=profile.get('linked_slots') or [slot]
         if profile.get('linked_slots') and config.get('test_upload'): raise RuntimeError('联动上传类别尚未确认，请取消上传选项后执行联动采集')
-        if set((health.get('selection') or {}).get('enabled_devices') or [])!=set(targets):
-            raise RuntimeError('实采要求仅启用目标 '+slot+'；不自动切换配置或混录其他设备')
-        for target_slot in targets:
-            target=(health.get('devices') or {}).get(target_slot) or {}
-            if target.get('hardware_connected') is not True or target.get('pipeline_state')!='ready': raise RuntimeError(target_slot+' 未就绪')
+        def record_readiness(sample):
+            evidence.setdefault('readiness_checks', []).append(sample)
+            save()
+        health=wait_capture_ready(api,targets,cancel,record_readiness)
         evidence['target_devices']=targets
         bindings={};cameras={};vive={};hands=[]
         if family in ('umi','dex'):
@@ -144,7 +201,6 @@ def run(config,folder,cancel=None,log=lambda text:None):
             evidence['bindings']=bindings
         else:
             target=(health.get('devices') or {}).get(slot) or {}
-            if not target.get('hardware_connected') or target.get('pipeline_state')!='ready':raise RuntimeError('EGO相机/IMU未就绪')
             evidence['camera_serial']=target.get('hardware_serial')
         emit('serial','通过',family.upper()+'连接前置检查通过；专项数据由本轮文件继续验证')
         previous=api.call('/api/v2/collection-task');evidence['previous_task']={k:previous.get(k) for k in ('name','source')}
@@ -155,6 +211,7 @@ def run(config,folder,cancel=None,log=lambda text:None):
         actual_task=created.get('storage_name') or created.get('name') or name
         evidence['actual_task']=actual_task
         check();evidence['test_task']=name;save()
+        health=wait_capture_ready(api,targets,cancel,record_readiness)
         try:
             started=api.call('/api/v2/session/start',{'command_id':'accept-start-'+uuid4().hex},timeout=60)
         except Exception:
@@ -298,6 +355,8 @@ def run(config,folder,cancel=None,log=lambda text:None):
     except Exception as exc:
         evidence['error']=type(exc).__name__+': '+str(exc);save();log(evidence['error'])
         failed_key='upload' if any(s['id']=='ACC-record' and s['status']=='通过' for s in evidence['steps']) else 'record'
+        if failed_key == 'record':
+            emit('upload','未测','前置采集流程未完成，未进入上传：'+evidence['error'])
         emit(failed_key,'未测' if cancel.is_set() or isinstance(exc,ButtonSessionChanged) else '失败','流程未完成：'+evidence['error']+'；详见 functional.json')
     finally:
         if owned:
