@@ -44,7 +44,7 @@ class InspectionWorker(QThread):
 
 
 class OrangePiPanel(QWidget):
-    title='香橙派整机验收'
+    title='设备巡检'
 
     def __init__(self):
         super().__init__()
@@ -65,7 +65,7 @@ class OrangePiPanel(QWidget):
         root.setSizeConstraint(QLayout.SetMinimumSize)
         scroll.setWidget(content)
         outer.addWidget(scroll)
-        heading=QLabel('香橙派整机功能验收')
+        heading=QLabel('设备巡检 · 公共检查与设备专项')
         heading.setStyleSheet('font-size:17px;font-weight:600')
         root.addWidget(heading)
         note=QLabel('常规测试只检查主机供电、网络、存储和账号；外接专项按 EGO / UMI / DEX 的连接、标定和数据契约分别执行。自动识别只读取生效配置，不切换槽位或抢占串口。勾选实采会创建保留的测试文件。')
@@ -114,7 +114,7 @@ class OrangePiPanel(QWidget):
         root.addWidget(self.profile_hint)
         self.login_test=QCheckBox('执行正反向登录测试（仅同一测试账号，会重新登录）')
         self.login_accounts = PatrolAccountPicker('orangepi', self)
-        self.record_test=QCheckBox('执行本轮短采集和 MCAP 校验（新增测试数据）')
+        self.record_test=QCheckBox('执行本轮短采集（按设备接口结果判定）')
         self.button_test=QCheckBox('配合本设备按键测试（建议 60 秒，允许提前停录）')
         self.upload_test=QCheckBox('上传本轮测试数据（保留本地文件）')
         self.record_seconds=QSpinBox()
@@ -122,7 +122,7 @@ class OrangePiPanel(QWidget):
         self.record_seconds.setValue(15)
         self.record_seconds.setSuffix(' 秒')
         self.assigned_task=QLineEdit()
-        self.assigned_task.setPlaceholderText('上传需要：已授权的系统分配任务 ID')
+        self.assigned_task.setPlaceholderText('当前已选分配任务可留空；本地任务上传需填系统任务 ID')
         test_form=QFormLayout()
         login_form=QFormLayout()
         login_form.addRow(self.login_test)
@@ -218,6 +218,18 @@ class OrangePiPanel(QWidget):
             self.record_test.setChecked(False);self.upload_test.setChecked(False);self.button_test.setChecked(False)
         self.login_test.setEnabled(not peripheral_only)
         if peripheral_only:self.login_test.setChecked(False)
+        if not self.busy and (self.session is None or self.sender() in (self.device, self.test_scope)):
+            from orangepi_modular import catalogue
+            known = family in ('ego', 'umi', 'dex', 'linked')
+            profile = {'family': 'dex' if family == 'linked' else family if known else 'host',
+                       'slot': family}
+            scope = self.test_scope.currentData()
+            rows = catalogue(profile, scope if known or scope == 'host' else 'host')
+            self.render({
+                'state': '待开始' if known else '待开始 · 专项将在识别设备后加载',
+                'cases': rows, 'counts': {'未执行': len(rows)}, 'report': '',
+                'preview_only': True,
+            })
 
     def _filter_results(self):
         if not hasattr(self,'table') or not self.session:return
@@ -282,7 +294,7 @@ class OrangePiPanel(QWidget):
                 raise ValueError('仅主机模式不执行外接设备实采')
             if config['test_upload'] and not config['test_record']:
                 raise ValueError('上传测试需同时选择本轮短采集')
-            if config['test_upload'] and (not config['assigned_task_id'].isdigit() or int(config['assigned_task_id'])<=0):
+            if config['test_upload'] and config['assigned_task_id'] and (not config['assigned_task_id'].isdigit() or int(config['assigned_task_id'])<=0):
                 raise ValueError('请填写允许接收测试数据的系统任务 ID')
             key=self.key_file.text().strip()
             if key and not Path(key).is_file():
@@ -362,7 +374,7 @@ class OrangePiPanel(QWidget):
         self.report.setEnabled(Path(session.get('report','')).is_file())
 
     def confirm_field_result(self):
-        if self.busy or not self.session or self._history:
+        if self.busy or not self.session or self._history or self.session.get('preview_only'):
             QMessageBox.information(self,'当前不可记录','请完成本轮检查；历史记录保持只读。');return
         index=self.table.currentRow()
         if index<0:

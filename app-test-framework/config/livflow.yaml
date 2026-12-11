@@ -8,3 +8,8 @@ capabilities:
   appium:appActivity: .MainActivity
   appium:noReset: true
   appium:newCommandTimeout: 120
+  appium:autoLaunch: false
+  appium:dontStopAppOnReset: true
+  appium:uiautomator2ServerLaunchTimeout: 30000
+  appium:uiautomator2ServerReadTimeout: 30000
+  appium:adbExecTimeout: 30000

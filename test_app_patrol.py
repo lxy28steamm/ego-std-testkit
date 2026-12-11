@@ -61,12 +61,13 @@ class PatrolTests(unittest.TestCase):
     def test_navigation_keeps_app_patrol_visible(self):
         import app as workstation
         window = workstation.MainWindow()
-        self.assertEqual(12, window.stack.count())
+        self.assertEqual(11, window.stack.count())
+        self.assertEqual('设备巡检', window.nav.item(0).text())
         window.nav.setCurrentRow(7)
         window._toggle_advanced(False)
         self.assertEqual(7, window.nav.currentRow())
         self.assertFalse(window.nav.item(7).isHidden())
-        self.assertFalse(window.nav.item(8).isHidden())
+        self.assertTrue(window.nav.item(8).isHidden())
         self.assertTrue(window.nav.item(9).isHidden())
         window.close()
 
@@ -230,6 +231,9 @@ class PatrolTests(unittest.TestCase):
             self.assertEqual({'未测':17},saved['counts'])
             self.assertNotEqual('已完成',saved['state'])
             self.assertIn('--device',commands[0])
+            self.assertIn('--capture-first', commands[0])
+            names = [case['id'].split('::')[-1] for case in saved['cases']]
+            self.assertEqual(names[3:5], ['test_flow_target_connection', 'test_flow_short_recording'])
             self.assertNotIn('-m',commands[0][3:])
 
 

@@ -7,10 +7,10 @@ from framework.livflow_flow import Flow, Cancelled, configuration
 pytestmark = pytest.mark.device
 
 
-@pytest.fixture(scope='session')
-def _flow(pytestconfig):
+@pytest.fixture
+def _flow(pytestconfig, livflow_ui):
     path = os.environ.get('APP_PATROL_FLOW_CONFIG', str(Path(__file__).parents[1]/'config/patrol.json'))
-    return Flow(configuration(path), os.environ.get('ANDROID_UDID',''), pytestconfig.artifact_dir)
+    return Flow(configuration(path), os.environ.get('ANDROID_UDID',''), pytestconfig.artifact_dir, ui=livflow_ui)
 
 
 @pytest.fixture

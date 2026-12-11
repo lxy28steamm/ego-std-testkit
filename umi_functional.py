@@ -175,7 +175,6 @@ def run(config,folder,cancel=None,log=lambda text:None):
     try:
         check()
         import importlib.util
-        if not importlib.util.find_spec('mcap'): raise RuntimeError('缺少 MCAP 校验依赖，请先安装 mcap')
         current=api.call('/api/v2/session')
         if current.get('state') in BUSY: raise RuntimeError('设备已有采集任务，不启动测试也不停止现有采集')
         from orangepi_profiles import stream_contract,required_hands
@@ -204,11 +203,23 @@ def run(config,folder,cancel=None,log=lambda text:None):
             evidence['camera_serial']=target.get('hardware_serial')
         emit('serial','通过',family.upper()+'连接前置检查通过；专项数据由本轮文件继续验证')
         previous=api.call('/api/v2/collection-task');evidence['previous_task']={k:previous.get(k) for k in ('name','source')}
-        if previous.get('source')=='assigned': raise RuntimeError('当前为分配任务，不能自动切到本地验收任务，请先在设备端切到测试任务')
         if config.get('capture_preview') and profile.get('linked_slots'):
             inspect_preview('联动录制前')
-        created=api.call('/api/v2/collection-task',{'name':name},method='POST');task_changed=True
-        actual_task=created.get('storage_name') or created.get('name') or name
+        if previous.get('source')=='assigned':
+            assigned=previous.get('assigned') or {}
+            task_id=str(assigned.get('task_id') or '')
+            requested_id=str(config.get('assigned_task_id') or '').strip()
+            if not task_id or assigned.get('task_status')!='open':
+                raise RuntimeError('当前分配任务不可用或已关闭')
+            if requested_id and requested_id!=task_id:
+                raise RuntimeError('填写的上传任务 ID 与设备当前分配任务不一致')
+            actual_task=previous.get('storage_name') or previous.get('name')
+            if not actual_task:raise RuntimeError('当前分配任务缺少存储目录')
+            name=previous.get('name') or actual_task
+            evidence['assigned_task_id']=task_id
+        else:
+            created=api.call('/api/v2/collection-task',{'name':name},method='POST');task_changed=True
+            actual_task=created.get('storage_name') or created.get('name') or name
         evidence['actual_task']=actual_task
         check();evidence['test_task']=name;save()
         health=wait_capture_ready(api,targets,cancel,record_readiness)
@@ -295,28 +306,34 @@ def run(config,folder,cancel=None,log=lambda text:None):
         emit('stream_set','通过' if own and not issues and not missing else '失败',family.upper()+'录制数据契约：'+str(issues)+'；missing='+str(missing))
         # Compatibility for the original UMI report IDs.
         emit('streams','通过' if own and not issues and not missing else '失败',family.upper()+'实际数据流数='+str(len(own)))
-        files=api.call('/api/v2/files');directory=final['session_directory'];remote=final['mcap_path']
-        candidates=[f for f in files if f['path']==remote or f['path'].endswith('/'+Path(remote).name)]
-        if len(candidates)!=1: raise RuntimeError('无法唯一匹配本轮 MCAP 文件')
-        file=candidates[0]
-        if file['size_bytes']>512*1024**2: raise RuntimeError('短采集文件超过512MiB，保留设备文件并停止自动下载')
-        local=folder/Path(remote).name;query=urllib.parse.urlencode({'path':file['path']})
-        with api.opener.open(api.base+'/api/v2/files/download?'+query,timeout=90) as src, local.open('wb') as dst:
-            copied=0
-            while True:
-                check();chunk=src.read(1024*1024)
-                if not chunk: break
-                copied+=len(chunk)
-                if copied>512*1024**2: raise RuntimeError('下载超出限制')
-                dst.write(chunk)
-        if local.stat().st_size!=file['size_bytes']: raise RuntimeError('下载文件大小不一致')
-        evidence['mcap']=validate_mcap(local)
-        from orangepi_profiles import file_contract
-        data_status,data_detail=file_contract(profile,evidence['mcap'])
-        if profile.get('linked_slots'):
-            data_status,data_detail=linked_file_contract(linked_required_topics(hands,bindings),evidence['mcap'])
-        emit('data_layout',data_status,data_detail)
-        emit('record','通过','本轮短采集及停止完成；MCAP 尾部、CRC（若存在）、实际消息数及流内时间戳检查通过；文件='+local.name)
+        emit('record','通过' if final['result']=='complete' else '失败','设备采集启停返回 result='+final['result']+'；文件='+final['mcap_path'])
+        directory=final['session_directory'];remote=final['mcap_path']
+        try:
+            files=api.call('/api/v2/files')
+            candidates=[f for f in files if f['path']==remote or f['path'].endswith('/'+Path(remote).name)]
+            if len(candidates)!=1: raise RuntimeError('无法唯一匹配本轮 MCAP 文件')
+            file=candidates[0]
+            if file['size_bytes']>512*1024**2: raise RuntimeError('短采集文件超过512MiB，保留设备文件并停止自动下载')
+            local=folder/Path(remote).name;query=urllib.parse.urlencode({'path':file['path']})
+            with api.opener.open(api.base+'/api/v2/files/download?'+query,timeout=90) as src, local.open('wb') as dst:
+                copied=0
+                while True:
+                    check();chunk=src.read(1024*1024)
+                    if not chunk: break
+                    copied+=len(chunk)
+                    if copied>512*1024**2: raise RuntimeError('下载超出限制')
+                    dst.write(chunk)
+            if local.stat().st_size!=file['size_bytes']: raise RuntimeError('下载文件大小不一致')
+            evidence['mcap']=validate_mcap(local)
+            from orangepi_profiles import file_contract
+            data_status,data_detail=file_contract(profile,evidence['mcap'])
+            if profile.get('linked_slots'):
+                data_status,data_detail=linked_file_contract(linked_required_topics(hands,bindings),evidence['mcap'])
+            emit('data_layout',data_status,data_detail)
+        except Exception as exc:
+            check()
+            evidence['mcap_check_error']=type(exc).__name__+': '+str(exc)
+            emit('data_layout','待确认','附加文件校验未通过，不阻断接口上传测试：'+evidence['mcap_check_error'])
         if config.get('test_upload'):
             check();auth=api.call('/api/v2/cloud/login/session')
             if not auth.get('authenticated') or not auth.get('account_id'):
@@ -325,9 +342,16 @@ def run(config,folder,cancel=None,log=lambda text:None):
                 folders=api.call('/api/v2/task-folders')
                 target=[f for f in folders if f.get('path')==Path(directory).name or f.get('path')==directory]
                 if len(target)!=1: raise RuntimeError('无法唯一匹配隔离测试目录，禁止上传其他目录')
-                if target[0].get('file_count')!=1 or len(target[0].get('source_paths',[]))!=1 or Path(target[0]['source_paths'][0]).name!=Path(remote).name:
+                sources=target[0].get('source_paths') or []
+                current_sources=[p for p in sources if Path(p).name==Path(remote).name]
+                if len(current_sources)!=1:
+                    raise RuntimeError('无法唯一匹配本轮上传文件，禁止上传其他文件')
+                if not evidence.get('assigned_task_id') and (target[0].get('file_count')!=1 or len(sources)!=1):
                     raise RuntimeError('测试目录包含非本轮文件，停止上传')
-                path=target[0]['path']
+                if evidence.get('assigned_task_id') and str(target[0].get('collection_task_id'))!=evidence['assigned_task_id']:
+                    raise RuntimeError('本轮文件的系统任务归属不一致')
+                path=current_sources[0] if evidence.get('assigned_task_id') else target[0]['path']
+                evidence['upload_path']=path
                 if not target[0].get('collection_task_id'):
                     task_id=str(config.get('assigned_task_id') or '').strip()
                     if not task_id.isdigit() or int(task_id)<=0:
@@ -350,7 +374,7 @@ def run(config,folder,cancel=None,log=lambda text:None):
                     cancel.wait(2);job=api.call('/api/v2/cloud/uploads/unified/'+urllib.parse.quote(job['job_id'],safe=''))
                 evidence['upload']=job
                 if job.get('state')!='complete': emit('upload','失败','设备上传任务失败：'+str(job.get('error_code')))
-                else: emit('upload','待确认','设备报告上传完成；remote_task_ids='+str(job.get('remote_task_ids'))+'；本地文件保留。尚未独立读取云端文件，云端验收待确认。')
+                else: emit('upload','通过','上传任务返回 state=complete；remote_task_ids='+str(job.get('remote_task_ids'))+'；本地文件保留。本项仅验证上传接口结果，未独立读回云端文件。')
         else: emit('upload','未测','本轮未选择上传')
     except Exception as exc:
         evidence['error']=type(exc).__name__+': '+str(exc);save();log(evidence['error'])

@@ -4,6 +4,10 @@ import pytest
 
 PREFIX = '@@APP_PATROL@@'
 NAMES = {
+    'test_device_discovery_entry_176': '176 版设备发现入口',
+    'test_appium_foreground_package': 'Appium 连接与前台应用验证',
+    'test_appium_reads_livflow_controls': 'Appium 任务页控件识别',
+    'test_appium_navigation_roundtrip': 'Appium 设备、我的、任务导航回读',
     'test_selected_account_login': '测试账号登录与任务页回读',
     'test_usb_camera_empty_scan': 'USB 相机无设备扫描提示',
     'test_guest_empty_login': '游客空登录校验',

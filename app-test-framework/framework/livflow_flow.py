@@ -400,11 +400,12 @@ class UI:
 
 
 class Flow:
-    def __init__(self, config, serial, output):
+    def __init__(self, config, serial, output, ui=None):
         self.config, self.output = config, Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.suppressed = False
-        self.ui = UI(serial, self.check_cancel)
+        self.ui = ui if ui is not None else UI(serial)
+        self.ui.check_cancel = self.check_cancel
         self.ui.on_duplicate = self._duplicate_evidence
         self.index = 0
         self.item = None
@@ -822,23 +823,38 @@ class Flow:
             assert (security==0)==want_open, '手机实际 Wi-Fi 安全类型与本轮配置不一致'
             self.note('手机已连接指定 Wi-Fi，且安全类型与本轮配置一致')
 
+    def discovered_button(self, root, sn):
+        for owner in reversed(list(root.iter('node'))):
+            serials = re.findall(r'SN:\s*([A-Za-z0-9_-]+)', UI.label(owner))
+            if sn not in serials:
+                continue
+            buttons = [node for node in owner.iter('node') if UI.label(node) == '连接设备']
+            if len(serials) != len(set(serials)) or len(buttons) != len(serials):
+                continue
+            # Flutter merges card labels into the list owner but keeps its buttons
+            # as ordered children. Only accept a one-to-one serial/button layout.
+            if any(node.get('enabled') == 'false' for node in buttons):
+                continue
+            bounds = [tuple(map(int, re.findall(r'-?\d+', node.get('bounds', '')))) for node in buttons]
+            if any(len(box) != 4 for box in bounds) or bounds != sorted(bounds, key=lambda box: box[1]):
+                continue
+            box = bounds[serials.index(sn)]
+            if box[2] > box[0] and box[3] > box[1]:
+                return box
+        raise AssertionError('指定 SN 对应的连接按钮无法唯一匹配，可能存在多个设备的合并控件')
+
     def connect_discovered_device(self, sn):
-        """Only tap the visible connect button when it belongs to the sole identified target."""
+        """Connect the exact SN using its card or the verified ordered list."""
         deadline=time.monotonic()+self.config['wait_timeout']
         attempts=0
         last_scan=time.monotonic()
         while time.monotonic()<deadline:
             root=self.ui.tree()
             text='\n'.join(UI.label(n) for n in root.iter('node'))
-            if 'SN: '+sn in text:
-                buttons=[n for n in root.iter('node') if UI.label(n)=='连接设备']
-                serials=set(re.findall(r'SN:\s*([A-Za-z0-9_-]+)',text))
-                if serials != {sn} or len(buttons)!=1:
-                    raise AssertionError('发现多个设备或连接入口不唯一，请人工选择指定 SN 后重试')
-                button=self.ui.find('连接设备',tree=root)
-                owners=[n for n in root.iter('node') if 'SN: '+sn in UI.label(n)]
-                if button and any(button[0] in list(owner.iter('node')) for owner in owners):
-                    _,(x1,y1,x2,y2)=button
+            if sn in re.findall(r'SN:\s*([A-Za-z0-9_-]+)', text):
+                bounds = self.discovered_button(root, sn)
+                if self.discovered_button(self.ui.tree(), sn) == bounds:
+                    x1,y1,x2,y2 = bounds
                     self.ui.adb('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
                     return
             if '未发现设备' in text and time.monotonic()-last_scan>=8:
@@ -886,6 +902,12 @@ class Flow:
         self.capture('connected_preview')
         return text
 
+    def provisioning_succeeded(self):
+        if not self.stereo_preview_is_visible():
+            return False
+        self.verify_phone_wifi(self.config['ssid'])
+        return True
+
     def connect(self):
         sn = self.config.get('device_sn', '')
         if not sn:
@@ -931,16 +953,27 @@ class Flow:
         if '视频预览' in reached and '左目 ·' in reached and '右目 ·' in reached:
             return self.finish_preview(reached,ssid)
         current = self.ui.text()
-        buttons = [UI.label(n) for n in self.ui.tree().iter('node') if n.get('class') == 'android.widget.Button']
-        wifi = next((x for x in buttons if x == ssid or x.startswith(ssid+' ·')), None)
-        if not wifi:
+        root = self.ui.tree()
+        buttons = [UI.label(n) for n in root.iter('node')
+                   if n.get('enabled') != 'false' and n.get('visible-to-user') != 'false'
+                   and (n.get('clickable') == 'true' or n.get('class') == 'android.widget.Button')]
+        candidates = list(dict.fromkeys(x for x in buttons if x == ssid or x.startswith(ssid+' ·')))
+        if len(candidates) > 1:
+            raise AssertionError('指定 Wi-Fi 存在多个不同入口，请核对网络名称')
+        if candidates:
+            self.ui.tap(candidates[0])
+        else:
             current_button = next((x for x in buttons if '本机已连接' in x), None)
             if not current_button:
-                self.pause('请在手机配网页选择本轮指定 Wi-Fi，完成选择后继续。')
+                self.pause('请在手机配网页选择本轮指定 Wi-Fi；进入预览且网络核对成功后会自动继续。',
+                           ready=self.provisioning_succeeded)
             else:
                 self.ui.tap(current_button)
                 self.ui.wait(lambda x: ssid in x)
                 self.ui.tap(ssid)
+        if self.provisioning_succeeded():
+            self.note('配网成功检查通过：已进入双目预览，手机目标 Wi-Fi 已核对')
+            return self.finish_preview(self.ui.text(), ssid)
         self.ui.seek('免密码网络')
         check = self.ui.find('免密码网络')
         assert check and check[0].get('checkable') == 'true', '未找到网络安全选项，停止配网'
@@ -951,10 +984,11 @@ class Flow:
             check = self.ui.find('免密码网络')
             assert check and (check[0].get('checked') == 'true') == want_open, '网络安全选项未切换成功'
         if not want_open:
-            self.pause('请在手机填写所选加密 Wi-Fi 的密码，停留在配网页，不要发送密码到聊天或工作台；填写后点击继续。')
+            self.ensure_wifi_password()
         # The operator may already have tapped Connect while entering a password.
         current=self.ui.text()
         if '视频预览' in current and '左目 ·' in current and '右目 ·' in current:
+            self.note('配网页已推进到预览，开始核对配网结果')
             return self.finish_preview(current,ssid)
         if not self.ui.find('连接网络'):
             reached=self.wait_for_provision_page()
@@ -968,12 +1002,24 @@ class Flow:
             self.ui.wait(lambda x: '视频预览' in x and '设备配网' not in x, timeout=25)
         except AssertionError:
             self.pause('请确认手机与 EGO 已连接同一个测试 Wi-Fi；APP 进入双目预览后会自动继续。',
-                       ready=self.stereo_preview_is_visible)
+                       ready=self.provisioning_succeeded)
         text = self.ui.wait(lambda x: '左目 ·' in x and '右目 ·' in x, timeout=self.config['wait_timeout'])
         self.verify_phone_wifi(ssid)
         if '左右画面暂未同步' in text:
             self.note('APP 提示独立双目预览，左右画面暂未同步；不据此判定录制文件同步情况', observation=True)
         self.capture('connected_preview')
+
+    def ensure_wifi_password(self):
+        root = self.ui.tree()
+        fields = [node for node in root.iter('node')
+                  if node.get('class') == 'android.widget.EditText'
+                  and node.get('password') == 'true'
+                  and node.get('enabled') != 'false']
+        if len(fields) == 1 and fields[0].get('text', ''):
+            self.note('配网页已有密码，继续提交连接网络')
+            return
+        self.pause('请在手机填写所选加密 Wi-Fi 的密码；若已连接成功，网络与预览核对后自动继续。',
+                   ready=self.provisioning_succeeded)
 
     def stop_recording(self):
         with self.cleanup():

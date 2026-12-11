@@ -7,9 +7,9 @@ from framework.livflow_flow import Flow, configuration
 pytestmark = [pytest.mark.device, pytest.mark.flow_usb]
 
 
-def test_usb_camera_empty_scan(pytestconfig,request):
+def test_usb_camera_empty_scan(pytestconfig,request, livflow_ui):
     path=os.environ.get('APP_PATROL_FLOW_CONFIG',str(Path(__file__).parents[1]/'config/patrol.json'))
-    flow=Flow(configuration(path),os.environ.get('ANDROID_UDID',''),pytestconfig.artifact_dir)
+    flow=Flow(configuration(path),os.environ.get('ANDROID_UDID',''),pytestconfig.artifact_dir, ui=livflow_ui)
     flow.item=request.node
     flow.home()
     flow.ui.tap('设备')

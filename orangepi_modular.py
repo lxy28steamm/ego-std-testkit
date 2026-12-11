@@ -7,7 +7,22 @@ from app_patrol_engine import BASE,write_session
 from orangepi_profiles import resolve,paths,required_hands,stream_contract
 
 HOST_KEYS={'api','identity','storage','battery','battery_level','battery_power','charging','network','ethernet','wifi','wifi_scan','cloud','storage_selection','storage_capacity','heartbeat','battery_limits','battery_long','login','login_reject','display'}
-DEVICE_NAMES=[('quality','本轮采集质量'),('selection','设备与实际槽位'),('serial','连接与手侧/相机识别'),('sensor','传感器就绪'),('calibration','本设备标定检查'),('preview','本设备画面预览'),('session','目标设备录制结果'),('stream_set','本设备数据流契约'),('stream_rates','本设备频率标准'),('writer','写入拒绝/取消/丢帧'),('disk_latency','写盘延迟'),('health_consistency','健康状态一致性'),('stability','本设备 Worker 重启'),('record','本轮采集及MCAP结构完整性'),('data_layout','本设备文件数据结构与标定载体'),('upload','本轮文件上传'),('button','实体按键与反馈')]
+DEVICE_NAMES=[('quality','本轮采集质量'),('selection','设备与实际槽位'),('serial','连接与手侧/相机识别'),('sensor','传感器就绪'),('calibration','本设备标定检查'),('preview','本设备画面预览'),('session','目标设备录制结果'),('stream_set','本设备数据流契约'),('stream_rates','本设备频率标准'),('writer','写入拒绝/取消/丢帧'),('disk_latency','写盘延迟'),('health_consistency','健康状态一致性'),('stability','本设备 Worker 重启'),('record','本轮采集启停接口结果'),('data_layout','本设备文件数据结构与标定载体'),('upload','本轮文件上传'),('button','实体按键与反馈')]
+
+
+CAPABILITY_PATHS = (
+    '/api/v2/ego-plus/wifi', '/api/v2/umi/cameras/preview.jpg',
+    '/api/v2/software-update', '/api/v2/software-update/check',
+    '/api/v2/software-update/apply', '/api/v2/ego-plus/maintenance',
+    '/api/v2/umi/vive/devices', '/api/v2/umi/vive/calibration',
+)
+HOST_STATUS_CHECKS = {
+    'software_update': ('软件更新状态', '/api/v2/software-update',
+                        ('current_version', 'state', 'ota_capable', 'checking', 'upgrading', 'update_available'),
+                        {'current_version': str, 'state': str, 'ota_capable': bool}),
+    'ego_plus_maintenance': ('EGO Plus 维护状态', '/api/v2/ego-plus/maintenance',
+                             ('state', 'active'), {'state': str, 'active': bool}),
+}
 
 
 def catalogue(profile,scope='all'):
@@ -16,6 +31,9 @@ def catalogue(profile,scope='all'):
     if scope in ('all','host'):
         result.append(dict(id='ACC-ego_plus_wifi', title='EGO Plus Wi-Fi 状态', module='主机常规 / 接口版本', scope='host', status='未执行', detail=''))
         result.append(dict(id='ACC-api_capabilities', title='新增接口能力', module='主机常规 / 接口版本', scope='host', status='未执行', detail=''))
+        for key, (title, _, _, _) in HOST_STATUS_CHECKS.items():
+            result.append(dict(id='ACC-'+key, title=title, module='主机常规 / 接口版本',
+                               scope='host', status='未执行', detail=''))
         for r in cases('umi'):
             if r['id'].removeprefix('ACC-') in HOST_KEYS:
                 r.update(scope='host',module='主机常规 / '+r['module']);result.append(r)
@@ -34,15 +52,27 @@ def collect(api,profile,scope,cancel):
         try:return api.call(path,timeout=5)
         except Exception as exc:errors[path]=type(exc).__name__;return None
     h=get('/api/v2/health') or {};spec=get('/openapi.json') or {}
-    b={'api_capabilities': {path: sorted(method for method in (spec.get('paths') or {}).get(path, {}) if method in ('get', 'put')) for path in ('/api/v2/ego-plus/wifi', '/api/v2/umi/cameras/preview.jpg')} if spec else None, 'health':{k:h.get(k) for k in ('overall_state','selection','devices','workers','storage','host','session')},'version':(spec.get('info') or {}).get('version')}
+    b={'api_capabilities': {path: sorted(method for method in (spec.get('paths') or {}).get(path, {}) if method in ('get', 'put', 'post')) for path in CAPABILITY_PATHS} if spec else None, 'health':{k:h.get(k) for k in ('overall_state','selection','devices','workers','storage','host','session')},'version':(spec.get('info') or {}).get('version')}
     b['health']['cloud']={k:(h.get('cloud') or {}).get(k) for k in ('device_sn','state','error_code','last_heartbeat_time_ns')}
     if scope in ('all','host'):
         for k,path in {'storage':'/api/v2/storage','network':'/api/v2/network','wifi':'/api/v2/network/wifi'}.items():b[k]=get(path)
+    if scope in ('all', 'host'):
+        for key, (_, path, fields, _) in HOST_STATUS_CHECKS.items():
+            if spec and 'get' not in b['api_capabilities'][path]:
+                continue
+            status = get(path)
+            if isinstance(status, dict):
+                b[key] = {field: status.get(field) for field in fields}
     if scope in ('all','host') and 'get' in (b.get('api_capabilities') or {}).get('/api/v2/ego-plus/wifi', []):
         wifi=get('/api/v2/ego-plus/wifi')
         b['ego_plus_wifi']={k:wifi.get(k) for k in ('readable','writable','password_set','connected','config_mode')} if isinstance(wifi,dict) else None
     if scope in ('all','peripheral'):
-        for k,path in paths(profile).items():b[k]=get(path)
+        for k,path in paths(profile).items():
+            # This GET pauses/recreates the EGO worker; use health identity instead.
+            if profile['family']=='ego' and k=='camera_devices':
+                b[k]=None
+                continue
+            b[k]=get(path)
         b['calibration']={k:b.get('cal_'+k) for k in ('left','right')}
         if profile['family']=='dex':
             b['realtime_sides']={hand:get('/api/v2/dex/realtime?hand='+hand) for hand in required_hands(b.get('bindings') or {})}
@@ -63,6 +93,14 @@ def evaluate(b,profile,scope='all',rules=None):
         wifi=b.get('ego_plus_wifi')
         put('ego_plus_wifi', '待确认' if wifi else '未测', '只读状态='+str(wifi)+'；连接状态与配置生效需结合实际网络核验，未修改配置。')
         put('api_capabilities', '待确认' if capabilities is not None else '未测', f"后端版本={b.get('version') or '未知'}；OpenAPI 声明={capabilities if capabilities is not None else '未获取'}；仅检查接口声明，Wi-Fi 配置及 UMI 预览实际功能未测试。")
+        for key, (_, _, _, required) in HOST_STATUS_CHECKS.items():
+            status = b.get(key)
+            if status is None:
+                put(key, '未测', '接口未声明或没有取得状态响应')
+            elif all(isinstance(status.get(field), kind) for field, kind in required.items()):
+                put(key, '通过', f'只读状态字段检查通过：{status}')
+            else:
+                put(key, '失败', f'只读状态缺少必需字段或字段类型不符：{status}')
     if scope=='host':return rows
     h=b.get('health') or {};dev=(h.get('devices') or {}).get(slot) or {};worker=(h.get('workers') or {}).get(slot) or {}
     connected=dev.get('hardware_connected',worker.get('hardware_connected'));ready=dev.get('pipeline_state') or worker.get('pipeline_state')
@@ -148,9 +186,22 @@ def inspect(config,password='',key_file='',cancel=None,on_update=lambda s:None):
         if scope!='host' and resolve(b['health'],requested)!=profile:raise ValueError('检查期间设备配置发生变化，请重跑')
         session['device_info']={'sn':(b['health'].get('cloud') or {}).get('device_sn') or '', 'version':b.get('version') or ''}
         session['cases']=evaluate(b,profile,scope,config.get('acceptance_rules'))
+        if config.get('require_ssd'):
+            storage = b.get('storage') or {}
+            external = [option for option in storage.get('options', [])
+                        if isinstance(option, dict) and option.get('kind') not in (None, 'local')]
+            available = any(option.get('available') is True and option.get('mounted') is not False
+                            for option in external)
+            session['cases'].append(dict(
+                id='ACC-external_storage', title='外挂存储必检', scope='host', module='主机常规 / 存储',
+                status='通过' if available else '失败', detail='要求可用且已挂载的外挂存储；检测结果='+str(available)))
         session['read_errors']=errors
         (folder/'metrics.json').write_text(json.dumps({'business':b,'profile':profile,'read_errors':errors},ensure_ascii=False,indent=2),encoding='utf-8')
         write_session(session);on_update(session)
+        if config.get('test_login') and scope in ('all','host'):
+            from orangepi_login_checks import run as login
+            lookup={r['id']:r for r in session['cases']}
+            for r in login(api,config.get('login_account',''),config.get('login_password','')):lookup['ACC-'+r['key']].update(status=r['status'],detail=r['detail'])
         if config.get('test_record'):
             from umi_functional import run
             cfg=dict(config,device_profile=profile)
@@ -164,10 +215,6 @@ def inspect(config,password='',key_file='',cancel=None,on_update=lambda s:None):
                 refreshed=evaluate(b,profile,scope,config.get('acceptance_rules'))
                 for r in refreshed:
                     if r['id'] in ('ACC-session','ACC-writer','ACC-disk_latency','ACC-stream_rates'):lookup[r['id']].update(status=r['status'],detail=r['detail'])
-        if config.get('test_login') and scope in ('all','host'):
-            from orangepi_login_checks import run as login
-            lookup={r['id']:r for r in session['cases']}
-            for r in login(api,config.get('login_account',''),config.get('login_password','')):lookup['ACC-'+r['key']].update(status=r['status'],detail=r['detail'])
         session['state']='已结束（含未测或待确认）' if any(r['status']!='通过' for r in session['cases']) else '已完成'
         if any(r['status']=='失败' for r in session['cases']):session['state']='检查失败'
     except Exception as exc:

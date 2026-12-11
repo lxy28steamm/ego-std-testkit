@@ -1,5 +1,5 @@
 """External-device contracts. Selection never changes the device configuration."""
-FAMILIES={'ego-lite-01':'ego','ego-std-235':'ego','ego-plus':'ego','umi':'umi','dex':'dex'}
+FAMILIES={'ego-lite':'ego','ego-lite-01':'ego','ego-std-235':'ego','ego-plus':'ego','umi':'umi','dex':'dex'}
 GUIDES={
  'ego':'EGO：USB 相机/IMU → 核对实际型号和生效槽位 → 读取相机/IMU标定。数据检查双目视频、IMU和时间戳，不使用手套串口规则。',
  'umi':'UMI：左右手串口及手侧识别 → 每侧相机、VIVE（按实际配置）→ 每手标定信息。数据检查控制/夹爪、配置的视频和追踪流。',

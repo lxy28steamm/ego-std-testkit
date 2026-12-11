@@ -62,7 +62,7 @@ class AppPatrolPanel(QWidget):
         title = QLabel('APP 巡检')
         title.setStyleSheet('font-size:17px;font-weight:600;color:#14181f')
         root.addWidget(title)
-        desc = QLabel('全量巡检一键运行框架与设备流程；登录、换卡时按提示继续。Android 手机在本页选择。')
+        desc = QLabel('全量巡检先连接设备、配网和短采集，再检查任务及设置；登录、换卡时按提示继续。Android 手机在本页选择。')
         desc.setWordWrap(True)
         root.addWidget(desc)
         grid = QGridLayout()
@@ -87,8 +87,10 @@ class AppPatrolPanel(QWidget):
         grid.addWidget(self.refresh, 1, 2)
         self.mode = QComboBox()
         self.mode.addItem('框架自检 · 3 项，不操作手机', 'selfcheck')
+        self.mode.addItem('LivFlow Appium 基础验证 · 3 项', 'appium_smoke')
         self.mode.addItem('LivFlow 基础巡检 · 5 项，会重启 APP', 'smoke')
         self.mode.addItem('LivFlow 预览检查 · 3 项，只读当前页面', 'preview')
+        self.mode.addItem('LivFlow 2.3.0 / 176 · 设备入口', 'release_176')
         self.mode.addItem('游客模式与空登录校验 · 4 项', 'flow_guest')
         self.mode.addItem('测试账号登录 · 1 项', 'flow_login')
         self.mode.addItem('USB 相机无设备扫描 · 1 项', 'flow_usb')
@@ -219,14 +221,16 @@ class AppPatrolPanel(QWidget):
 
     def _mode_changed(self):
         mode = self.mode.currentData()
-        self.idle.setVisible(mode == 'smoke' or mode.startswith('flow_'))
+        self.idle.setVisible(mode in ('smoke','appium_smoke') or mode.startswith('flow_'))
         self.idle.setText('已确认没有正在采集或上传，允许执行本轮已选择的操作' if mode.startswith('flow_') else
                           '已确认 APP 没有正在采集或上传，可以重启进行基础巡检')
         for widget,specific in ((self.allow_parameters,'flow_parameters'),(self.allow_record,'flow_record'),(self.allow_upload,'flow_upload')):
             widget.setVisible(mode in (specific,'flow_all','flow_full'))
-        self.hint.setText({'selfcheck': '检查配置校验逻辑，不连接或操作手机。',
-            'smoke': '使用中文界面和测试账号。会重启 APP，如已登录会先退出，再检查空表单、游客导航和语言切换。',
+        self.hint.setText({'appium_smoke': '需要本机 Appium 服务和已授权手机；验证前台包名、控件识别和导航，不退出账号、不采集或上传。',
+            'selfcheck': '检查配置校验逻辑，不连接或操作手机。',
+            'smoke': '需要本机 Appium 服务。使用中文界面和测试账号。会重启 APP，如已登录会先退出，再检查空表单、游客导航和语言切换。',
             'preview': '前提：手机与设备已接入无密码“灵生测试”Wi-Fi，LivFlow 正在中文双目预览页。不会自动连接、配网或开始采集。',
+            'release_176': '先核对已安装的版本号，再打开设备页检查扫描或连接入口。',
             'flow_guest': '如已登录，会先退出账号，再检查空登录、任务页、蓝牙/USB入口与我的页面。',
             'flow_login': '选择本机测试账号后开始。已有登录态会先退出，再使用所选账号登录并检查任务页。',
             'flow_usb': '检查未连接 USB 相机时的扫描提示。相机权限需要你在手机上处理；不会连接相机或开始采集。',
@@ -381,7 +385,7 @@ class AppPatrolPanel(QWidget):
             if mode==key and not widget.isChecked():
                 QMessageBox.information(self,'本流程尚未允许实际操作','请确认测试条件并勾选“'+label+'”后执行。')
                 return
-        if (mode == 'smoke' or mode.startswith('flow_')) and not self.idle.isChecked():
+        if (mode in ('smoke','appium_smoke') or mode.startswith('flow_')) and not self.idle.isChecked():
             QMessageBox.warning(self, '请确认手机空闲', '本轮会控制 LivFlow 页面。请结束已有采集和上传后勾选确认。')
             return
         config_path = self.flow_config_path if self.flow_config_path.is_file() else root/'config/patrol.json'
@@ -433,7 +437,7 @@ class AppPatrolPanel(QWidget):
         env.insert('PYTHONIOENCODING', 'utf-8')
         env.insert('PYTHONUTF8', '1')
         env.remove('PYTHONPATH')
-        if mode == 'smoke' or mode.startswith('flow_'):
+        if mode in ('smoke','appium_smoke') or mode.startswith('flow_'):
             try:
                 account = self.login_accounts.selected_account()
                 if account:

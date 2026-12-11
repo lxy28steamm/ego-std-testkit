@@ -317,372 +317,43 @@ def print_grouped_summary(r, s: dict, show_pass: bool = False) -> None:
 def auto_checks(api: Api, r: R, model: str, do_collect: bool,
                 device_id: str = "", account: str = "", password: str = "",
                 require_ssd: bool = False) -> None:
-    """require_ssd=True 时强制校验外挂 SSD（出厂验收场景）；
-    默认 False —— 没插外挂盘判PASS 并说明当前测试范围。"""
-    print("\n--- 自动检查 ---")
-
-    # 版本号来自 openapi.json 的 info.version。批量巡检的汇总表要显示它，
-    # 所以这里顺手收进 meta（不新增检查项，避免影响单台报告的项数）。
-    st_v, spec = api.get("/openapi.json")
-    if st_v == 200 and isinstance(spec, dict):
-        r.meta["version"] = str((spec.get("info") or {}).get("version", ""))
-        r.meta["app"] = str((spec.get("info") or {}).get("title", ""))
-
-    # 目标设备在线门禁：设备没接时，后面一堆检查会连锁失败，先说清楚
-    st0, h0 = api.get("/api/v2/health")
-    # 连不上时 api.get 返回的是错误字符串而不是 dict，这里必须先判类型，
-    # 否则批量巡检扫到离线设备会直接 AttributeError 崩掉（而不是记成 FAIL）
-    h0 = h0 if isinstance(h0, dict) else {}
-
-    # ---- 设备身份（SN / 序列号 / 平台 ID）--------------------------
-    # ⚠️ 这里有好几个"看起来都像 SN"的字段，别混用，各有各的用处：
-    #   cloud.device_sn        = pi-<树莓派hostname>   整机 SN，报告里显示这个
-    #   cloud.device_serial    = <去掉 pi- 的那段>      同上，只是短写法
-    #   cloud.ldp_device_id    = EL-H1-260801-2534     平台侧设备 ID（交付单上用这个）
-    #   devices[槽位].hardware_serial = 0152312181647  **相机芯片**序列号，不是整机 SN
-    # 混出来的教训：我一度把 camera 的 serial 当成整机 SN 报出去，被一眼看穿。
-    cl = (h0 or {}).get("cloud") or {}
-    r.meta["sn"] = str(cl.get("device_sn") or "")
-    r.meta["serial"] = str(cl.get("device_serial") or "")
-    r.meta["ldp_id"] = str(cl.get("ldp_device_id") or "")
-    # 相机芯片序列号：留着，坏货返修时厂商要这个。
-    # ⚠️ 取值来源踩过坑：同一个字段名在三个地方，值不一样——
-    #    selection.devices[槽位].hardware_serial = None   ← 空的！
-    #    devices[槽位].hardware_serial            = 0152312181647   ✅
-    #    workers[槽位].hardware_serial            = 0152312181647   ✅
-    # 所以只能从 health.devices / health.workers 取，取 selection.devices 会拿到 None。
-    _dslots = ((h0 or {}).get("selection") or {}).get("devices") or {}
-    _adev = (((h0 or {}).get("selection") or {}).get("active_selection") or {})
-    _adev = _adev.get("camera_device", "") if isinstance(_adev, dict) else ""
-    _hdev = (h0 or {}).get("devices") or {}
-    _hwrk = (h0 or {}).get("workers") or {}
-    _csn = ((_hdev.get(_adev) or {}).get("hardware_serial")
-            or (_hwrk.get(_adev) or {}).get("hardware_serial") or "")
-    r.meta["camera_sn"] = str(_csn or "")
-
-    devmap = _dslots
-    active_dev = ((h0 or {}).get("selection") or {}).get("active_selection") or {}
-    active_dev = active_dev.get("camera_device", "") if isinstance(active_dev, dict) else ""
-    if device_id:
-        tgt = devmap.get(device_id)
-        if tgt:
-            online = bool(tgt.get("logical_online")) and bool(tgt.get("hardware_connected"))
-            r.add("DEV-ONLINE", f"目标设备 {device_id}", "PASS" if online else "FAIL",
-                  f"online={tgt.get('logical_online')} hardware={tgt.get('hardware_connected')} "
-                  f"pipeline={tgt.get('pipeline_state')} calib={tgt.get('calibration_state')}",
-                  "/api/v2/health")
-            if not online:
-                r.add("DEV-HINT", "排查提示", "WARN",
-                      f"{device_id} 未接入，硬件相关检查会连锁失败；接好头环/SSD 后重测", "")
-        else:
-            r.add("DEV-ONLINE", f"目标设备 {device_id}", "WARN",
-                  f"设备清单中无此项，已知={list(devmap)}", "/api/v2/health")
-
-    # E-D-004 采集控制台 —— 同时充当「设备可达性」闸门
-    st, d = api.get("/api/v2/health")
-    if st == 200 and isinstance(d, dict):
-        state = d.get("overall_state", "?")
-        prof = d.get("profile", "?")
-        devs = (d.get("selection") or {}).get("enabled_devices") or []
-        # 顺手收进 meta：批量巡检的汇总表直接取这几项，不必再请求一遍设备
-        r.meta["state"] = str(state)
-        r.meta["profile"] = str(prof)
-        r.meta["devices"] = ",".join(str(x) for x in devs)
-        # 相机型号：--model 给的是用户口径（233/235），profile 是设备口径（ego-std-235）
-        r.meta["model"] = model or ""
-        r.meta["slot"] = MODEL_SLOT.get(model, "") or ""
-        r.add("E-D-004", "采集控制台", "PASS" if state == "healthy" else "WARN",
-              f"state={state} profile={prof} devices={devs}", "/api/v2/health")
-    else:
-        # 设备根本连不上：后面每一条都会顺带 FAIL 一遍（相机/SSD/网线/画面…），
-        # 全是同一个根因的噪音。批量巡检扫到离线设备时，一屏 FAIL 反而看不出真相。
-        # 所以这里直接短路：只留一条"设备不可达"，其余不再逐项打。
-        r.meta["state"] = "UNREACHABLE"
-        r.meta["profile"] = ""
-        r.meta["devices"] = ""
-        r.meta["cameras"] = 0
-        hint = {
-            0: "连接超时/拒绝（设备关机？IP 变了？不在同一网段？）",
-            404: "路径不存在（这台可能不是 ego 设备，或 API 版本不同）",
-        }.get(st, str(d)[:120])
-        r.add("E-D-004", "设备可达性", "FAIL", f"HTTP {st} — {hint}", "/api/v2/health")
-        r.add("OFFLINE-SKIP", "其余检查", "SKIP", "设备不可达，已跳过全部硬件检查", "")
-        return
-
-    # E-D-003 相机检测
-    #
-    # ⚠️ 原来这里打的是 /api/v2/dex/camera-devices，那是 **Dex 机型专用**接口，
-    # 在 Ego-Std / Ego-Lite 上恒返回 []，于是每台都误报 "检出相机 0 台" FAIL。
-    # 实测 2026-10-03 确认：相机真实状态在 /api/v2/health 的 selection 里：
-    #   selection.active_selection.camera_device = 当前生效槽位
-    #   selection.devices[槽位].logical_online / hardware_connected / pipeline_state
-    # 判据改成"生效槽位是否硬件已连接"，这才是"相机插没插"的真实答案。
-    #
-    # 给了 --model 就先把槽位切过去（233 → ego-lite-01，235 → ego-std-235），
-    # 否则会出现"插的是 235、但设备还停在 ego-lite-01 槽位"→ 误判相机没插。
-    act = active_dev or ""
+    """Use the same execution and acceptance engine as the Orange Pi panel."""
+    from urllib.parse import urlsplit
+    from orangepi_modular import inspect
+    target = urlsplit(api.base)
     if model:
-        want_slot = MODEL_SLOT.get(model)
-        if want_slot and want_slot != act:
-            # ⚠️ 采集中切不了相机：PUT /device-selection 会返
-            #    409 session_active "DEVICE cannot be changed during an active Session"
-            # 所以先看有没有在录，有就停掉再切。
-            st_s, s_s = api.get("/api/v2/session")
-            if st_s == 200 and isinstance(s_s, dict) and s_s.get("state") == "recording":
-                _stop_session(api, f"autotest-preselect-{int(time.time())}")
-                time.sleep(2)
-            stx, resx = api.put("/api/v2/device-selection", {"camera_device": want_slot})
-            if stx < 400:
-                time.sleep(3)          # 等设备重启对应 pipeline
-                _, h2 = api.get("/api/v2/health")
-                prev = act
-                act = ((h2 or {}).get("selection") or {}).get(
-                    "active_selection", {}).get("camera_device") or ""
-                devmap = (h2 or {}).get("selection", {}).get("devices") or devmap
-                r.add("CAM-SEL", "相机选型", "PASS" if act == want_slot else "WARN",
-                      f"型号{model} → 槽位 {want_slot}（切换前 {prev or '无'}）"
-                      f" 生效={act}", "/api/v2/device-selection")
-            else:
-                r.add("CAM-SEL", "相机选型", "FAIL",
-                      f"型号{model} → 槽位 {want_slot} 切换失败 HTTP {stx}: "
-                      f"{str(resx)[:140]}", "/api/v2/device-selection")
-        else:
-            r.add("CAM-SEL", "相机选型", "PASS",
-                  f"型号{model} → 槽位 {want_slot}，已是当前生效槽位，无需切换",
-                  "/api/v2/device-selection")
-    else:
-        r.add("CAM-SEL", "相机选型", "SKIP",
-              "未给 --model（233 / 235），按当前生效槽位检查", "")
-
-    act = act or ""
-    tgt_slot = devmap.get(act) or {}
-    hw_ok = bool(tgt_slot.get("hardware_connected")) and bool(tgt_slot.get("logical_online"))
-    r.meta["cameras"] = 1 if hw_ok else 0
-    want_chip = ("SC%sHGS" % model) if model else ""
-    chip_txt = ""
-    if want_chip:
-        stc, cs = api.get("/api/v2/camera/settings")
-        paths = ""
-        if stc == 200 and isinstance(cs, dict):
-            for k, v in cs.items():
-                if k.endswith("_device_path") and want_chip in str(v or ""):
-                    paths = f" 配置路径命中 {k}"
-                    break
-            else:
-                paths = f" 但 /camera/settings 里没找到含 {want_chip} 的 *_device_path"
-        chip_txt = f" 期望芯片={want_chip}{paths}"
-    if act:
-        r.add("E-D-003", "相机检测", "PASS" if hw_ok else "FAIL",
-              f"生效槽位={act} hardware_connected={tgt_slot.get('hardware_connected')} "
-              f"pipeline={tgt_slot.get('pipeline_state')} 相机SN={r.meta.get('camera_sn') or '未取到'}"
-              + chip_txt,
-              "/api/v2/health")
-    else:
-        r.add("E-D-003", "相机检测", "WARN",
-              "health.selection 没给 active_selection.camera_device，无法判定", "/api/v2/health")
-
-    # E-L-017 / E-D-003 画面预览（抓一帧）
-    st3, img = api.get("/api/v2/preview/snapshot.jpg", raw=True)
-    ok_img = st3 == 200 and isinstance(img, (bytes, bytearray)) and len(img) > 5000
-    size = f"{len(img)/1024:.0f}KB" if isinstance(img, (bytes, bytearray)) else str(img)[:60]
-    if not hw_ok:
-        # 相机根本没连上，抓帧必然失败（实测会 timeout 或 500）。
-        # 根因已由 E-D-003 报过，这里再报一条 FAIL 只是噪音 —— 判 SKIP。
-        r.add("E-L-017", "画面预览", "SKIP",
-              f"相机未连接（槽位 {act} hardware_connected=False），跳过抓帧。"
-              f"实测 HTTP {st3}", "/api/v2/preview/snapshot.jpg")
-    else:
-        r.add("E-L-017", "画面预览", "PASS" if ok_img else "FAIL",
-              f"抓帧 HTTP {st3} 大小 {size}", "/api/v2/preview/snapshot.jpg")
-
-    # E-D-006 SSD 存储
-    # E-D-006 SSD 存储
-    #
-    # 原来这里同时加了 E-D-006 和 E-L-013 两条，**同接口同判据，纯重复**，
-    # 只是名字里带个 "(Livstudio)"。已合并成一条。
-    #
-    # 2026-10-08 调整：没插外挂 SSD 时不再判 FAIL。
-    # 原逻辑只看 kind != "local" 的盘，没插就 FAIL —— 对"出厂必检SSD"的场景是对的，
-    # 但研发自测/本机调试时设备往往不挂外置盘，会把整台设备标成不合格，
-    # 掩盖真正的故障。现在改为：只有系统里存在外挂盘时才检查其可用性；
-    # 没有外挂盘则判 PASS 并明确说明"未接外挂盘"，让报告反映真实测试范围。
-    # 需要强制要求 SSD 的场景（出厂验收）用 --require-ssd 打开。
-    st4, s = api.get("/api/v2/storage")
-    if st4 == 200 and isinstance(s, dict):
-        kind = s.get("current_kind", "?")
-        # 当前存储（无论内外部）都要报容量 —— 交付场景关心"还剩多少"。
-        # ⚠️ opts 里可能混入非 dict 元素（实测踩过：'str' object has no attribute
-        #    'get'），取容量前必须过滤，否则遍历时崩。
-        opts = [o for o in (s.get("options") or []) if isinstance(o, dict)]
-        ext = [o for o in opts if o.get("kind") not in ("local",)]
-        avail = [o for o in ext if o.get("available")]
-        cur_opt = next((o for o in opts
-                        if s.get("current") in (o.get("storage_id"), o.get("path"))), None)
-        cap = ""
-        for o in ([cur_opt] if cur_opt else (avail or ext)):
-            tot, free = o.get("total_bytes"), o.get("free_bytes")
-            if tot:
-                cap = " 容量 %.1f/%.1f GB" % ((free or 0) / 2**30, tot / 2**30)
-                break
-
-        if avail:
-            # 有外挂盘且可用 —— 正常通过
-            r.add("E-D-006", "SSD存储", "PASS",
-                  f"当前={kind} 外挂可用={[o.get('kind') for o in avail]}{cap}",
-                  "/api/v2/storage")
-        elif require_ssd:
-            # 强制要求 SSD 且没插 —— 验收场景该拦
-            r.add("E-D-006", "SSD存储", "FAIL",
-                  f"要求外挂SSD但未接（当前={kind} "
-                  f"候选={[(o.get('kind'), o.get('available')) for o in opts]}）",
-                  "/api/v2/storage")
-        elif ext:
-            # 挂了外挂盘但不可用 —— 真正的故障，该报
-            r.add("E-D-006", "SSD存储", "FAIL",
-                  f"外挂盘已接但不可用：{[(o.get('kind'), o.get('available')) for o in ext]}{cap}",
-                  "/api/v2/storage")
-        else:
-            # 场景：本机无外挂盘（研发自测/本机调试）。这是真实测试范围，不是故障。
-            r.add("E-D-006", "SSD存储", "PASS",
-                  f"未接外挂盘，当前={kind}（本机存储）{cap}"
-                  f"；--require-ssd 可强制校验", "/api/v2/storage")
-    else:
-        r.add("E-D-006", "SSD存储", "FAIL", f"HTTP {st4}", "/api/v2/storage")
-
-    # E-D-007 网线
-    st5, n = api.get("/api/v2/network")
-    if st5 == 200 and isinstance(n, dict):
-        eth = [i for i in (n.get("interfaces") or []) if i.get("interface") == "eth0"]
-        ipup = eth and eth[0].get("connected") and eth[0].get("ip_address")
-        r.add("E-D-007", "网线功能", "PASS" if ipup else "WARN",
-              f"wlan={n.get('ip_address')} eth0={(eth[0].get('ip_address') or '未连接') if eth else '无 eth0'}",
-              "/api/v2/network")
-    else:
-        r.add("E-D-007", "网线功能", "FAIL", f"HTTP {st5}", "/api/v2/network")
-
-    # E-D-002 网络：WiFi 列表可自动读，删网/重连仍要人工点
-    st9, wifi = api.get("/api/v2/network/wifi")
-    n_wifi = len(wifi) if st9 == 200 and isinstance(wifi, list) else -1
-    cur = [w.get("ssid") for w in wifi if w.get("active")] if n_wifi > 0 else []
-    r.add("E-D-002", "网络功能", "PASS" if n_wifi > 0 else "FAIL",
-          f"扫描到 WiFi {n_wifi} 个，当前连接 {cur or '无'}", "/api/v2/network/wifi")
-
-    # E-L-012 登录：正向 + 错误密码反向（给了账号才跑）
-    if account:
-        stl, lr = api.post("/api/v2/cloud/login", {"account": account, "password": password})
-        ok_login = stl < 400 and isinstance(lr, dict) and not lr.get("error_code")
-        r.add("E-L-012", "登录功能", "PASS" if ok_login else "FAIL",
-              f"正向登录 HTTP {stl} {str(lr)[:110]}", "/api/v2/cloud/login")
-        stb, br = api.post("/api/v2/cloud/login",
-                           {"account": account, "password": password + "__wrong__"})
-        rejected = stb >= 400 or (isinstance(br, dict) and br.get("error_code"))
-        r.add("E-L-012B", "错误密码被拒", "PASS" if rejected else "FAIL",
-              f"HTTP {stb} {str(br)[:110]}", "/api/v2/cloud/login")
-    else:
-        r.add("E-L-012", "登录功能", "SKIP", "未给 --account，跳过", "")
-
-    # E-E-009 分辨率 / 标定
-    expect_imu_hz, expect_cam_hz = 0.0, 0.0
-    st6, cs = api.get("/api/v2/camera/settings")
-    if st6 == 200 and isinstance(cs, dict):
-        w, h, fps = cs.get("width"), cs.get("height"), cs.get("fps")
-        # 采集实测用的期望频率：摄像头取 fps，IMU 取 imu_rate 兜底 200
-        try:
-            expect_cam_hz = float(fps) if fps else 0.0
-        except (TypeError, ValueError):
-            expect_cam_hz = 0.0
-        try:
-            expect_imu_hz = float(cs.get("imu_rate") or 200)
-        except (TypeError, ValueError):
-            expect_imu_hz = 200.0
-        want = MODEL_RES.get(model)
-        if want:
-            ok = (w, h) in want
-            r.add("E-E-009", "标定检验", "PASS" if ok else "WARN",
-                  f"实测 {w}x{h}@{fps} 型号{model} 可接受={sorted(want)}"
-                  + ("" if ok else f"；生效设备={active_dev}（不在可接受集合，请确认是否配错）"),
-                  "/api/v2/camera/settings")
-        else:
-            r.add("E-E-009", "标定检验", "WARN",
-                  f"实测 {w}x{h}@{fps}，生效设备={active_dev}（未给 --model，跳过比对）",
-                  "/api/v2/camera/settings")
-
-        # IMU 专项：端口 / 开关 / 状态
-        #
-        # ⚠️ 原判据只读 ego_std_235_imu_port，实测该字段是 None，而 IMU 实际挂在
-        # ego_lite_01_imu_port 上（SC233HGS 的 USB 串口）→ 每台都误报 FAIL。
-        # 正确做法：**任一非空端口即算接上**（不同 profile 字段名不同）。
-        # record_imu 只作为参考信息打印，不参与判定 ——
-        # 实测 record_imu=False 时照样采出 200Hz IMU 数据（走 USB 内部通道）。
-        imu_port = (cs.get("ego_std_235_imu_port") or cs.get("ego_lite_01_imu_port")
-                    or cs.get("umi_imu_port") or "")
-        rec = cs.get("record_imu")
-        rate = cs.get("imu_rate")
-        if imu_port:
-            r.add("IMU-CFG", "IMU配置", "PASS",
-                  f"port={imu_port} rate={rate}（record_imu={rec}，仅供参考）",
-                  "/api/v2/camera/settings")
-        else:
-            r.add("IMU-CFG", "IMU配置", "WARN",
-                  f"未读到 IMU 端口（record_imu={rec} rate={rate}）；"
-                  f"若本机型 IMU 走 USB 内部通道则属正常", "/api/v2/camera/settings")
-
-    st7, u = api.get("/api/v2/umi/sensor-status")
-    if st7 == 200 and isinstance(u, dict):
-        # state 可能是 ready / waiting。waiting 多半是"没启采、等指令"，
-        # 不是硬件故障，所以只在这两种状态下区分 PASS / WARN。
-        st_u = u.get("state")
-        bad = [s["side"] for s in (u.get("sides") or []) if s.get("required") and not s.get("valid")]
-        if bad:
-            st_txt, level = f"未就绪侧={bad}", "WARN"
-        elif st_u == "ready":
-            st_txt, level = "已就绪", "PASS"
-        else:
-            st_txt, level = f"state={st_u}（未启采时正常）", "WARN"
-        r.add("IMU-SENSOR", "IMU传感器", level, f"{st_txt} sides={len(u.get('sides') or [])}",
-              "/api/v2/umi/sensor-status")
-    else:
-        r.add("IMU-SENSOR", "IMU传感器", "FAIL", f"HTTP {st7}", "/api/v2/umi/sensor-status")
-
-    # E-L-011 页面信息
-    #
-    # ⚠️ 原判据 `state != "configured"` 是错的：设备正常时 state=**online**
-    # 且 configured=true（两个字段语义不同：state=平台连接态，configured=是否已配置）。
-    # 照原判据 EVERY healthy device 都被判 WARN。改成：configured 为真即 PASS。
-    st8, cl = api.get("/api/v2/cloud")
-    if st8 == 200 and isinstance(cl, dict):
-        cfg = bool(cl.get("configured"))
-        r.add("E-L-011", "页面检查", "PASS" if cfg else "WARN",
-              f"state={cl.get('state')} configured={cfg} sn={cl.get('device_sn')} "
-              f"ldp_id={cl.get('ldp_device_id')}", "/api/v2/cloud")
-    else:
-        r.add("E-L-011", "页面检查", "FAIL", f"HTTP {st8}", "/api/v2/cloud")
-
-    # 上一轮采集的队列/丢帧指标（只读，不需要启采）
-    _queue_history(api, r)
-
-    # 采集启停（需显式开启）
-    if do_collect:
-        _collect_round(api, r, expect_imu_hz=expect_imu_hz, expect_cam_hz=expect_cam_hz)
-    else:
-        r.add("E-D-005", "采集启停", "SKIP", "未加 --do-collect，跳过实测", "")
-
-    # ---- 数据质量与接口一致性增强检查（DQ-xxx 组）----
-    # 2026-10-08 新增。覆盖原体检没抓到的四类问题：
-    #   DQ-1xx 产物假成功（complete 但 0 字节 / 仍 .partial）
-    #   DQ-2xx 充电链路一致性（status 与电流符号矛盾）
-    #   DQ-3xx 状态字段自相矛盾（overall=healthy 但下层全 idle 等）
-    #   DQ-4xx 数据流质量（帧率/丢帧/写盘）—— 不启采也能读上一轮指标
-    #   DQ-5xx 只读 API 探针（相机型号/多网卡/存储/云端）
-    # 全程只读 GET，不改变设备状态；模块缺失时静默跳过，不影响原有体检。
-    try:
-        import dq_extra
-        _dq = dq_extra.run_all(getattr(api, "base", ""), h0, r)
-        # 把增强项数量并进 meta，批量汇总表可显示
-        r.meta["dq_extra"] = len(getattr(_dq, "own", []))
-    except Exception as exc:  # noqa: BLE001
-        r.add("DQ-000", "增强检查", "SKIP",
-              f"dq_extra 未启用或异常：{type(exc).__name__}", "")
+        status, session = api.get('/api/v2/session')
+        if status != 200 or session.get('state') in ('preparing', 'recording', 'stopping', 'finalizing'):
+            r.add('ACC-selection', '相机选型', 'FAIL', '设备会话未确认空闲，无法切换型号')
+            return
+        slot = {'233': 'ego-lite-01', '235': 'ego-std-235'}[model]
+        status, result = api.put('/api/v2/device-selection', {'camera_device': slot})
+        if status != 200:
+            r.add('ACC-selection', '相机选型', 'FAIL', '设备槽位切换未完成')
+            return
+        time.sleep(3)
+        device_id = slot
+    config = dict(host=target.hostname, api_port=target.port or 18000,
+                  acceptance=device_id or 'auto', test_scope='all',
+                  test_record=do_collect, capture_preview=do_collect,
+                  record_seconds=15, require_ssd=require_ssd,
+                  test_login=bool(account and password),
+                  login_account=account, login_password=password)
+    session = inspect(config)
+    r.meta.update(session.get('device_info') or {})
+    r.meta['acceptance_device'] = session.get('acceptance_device', '')
+    r.meta['shared_report'] = session['report']
+    statuses = {'通过': 'PASS', '失败': 'FAIL', '待确认': 'WARN', '未测': 'SKIP', '未执行': 'SKIP'}
+    for row in session['cases']:
+        r.add(row['id'], row['title'], statuses[row['status']], row.get('detail', ''), 'shared-inspection')
+        if r.items and r.items[-1]['id'] == row['id']:
+            module = row.get('module', '')
+            group = next((value for word, value in (
+                ('存储', 'storage'), ('网络', 'network'), ('供电', 'power'),
+                ('账号', 'account')) if word in module), 'device' if row.get('scope') == 'peripheral' else 'product')
+            r.items[-1]['group'] = group
+    if session.get('error'):
+        r.add('ACC-engine', '巡检执行', 'FAIL', session['error'])
 
 
 def _queue_history(api: Api, r: R) -> None:
@@ -1158,7 +829,7 @@ def main() -> None:
     ap.add_argument("--model", default="", choices=["", "233", "235"],
                     help="相机型号：233→设备槽位 ego-lite-01，235→ego-std-235。"
                          "会先切槽位再自检（采集中会自动先停采），并按型号校验收分辨率")
-    ap.add_argument("--device-id", default="ego-std-235",
+    ap.add_argument("--device-id", default="auto",
                     help="目标逻辑设备 id，用于门禁检查（默认 ego-std-235）")
     ap.add_argument("--account", default="", help="Livstudio 账号，给了才测登录")
     ap.add_argument("--password", default="", help="Livstudio 密码")

@@ -27,6 +27,12 @@ class ModularTests(unittest.TestCase):
         import threading
         collect(api,p,'host',threading.Event())
         self.assertFalse(any('/umi/' in c.args[0] or '/dex/' in c.args[0] or '/camera/' in c.args[0] for c in api.call.call_args_list))
+    def test_ego_collection_never_restarts_worker_for_camera_enumeration(self):
+        import threading
+        api=Mock();api.call.return_value={}
+        collect(api,{'family':'ego','slot':'ego-lite-01'},'peripheral',threading.Event())
+        self.assertNotIn('/api/v2/camera/stereo-uvc/devices',[c.args[0] for c in api.call.call_args_list])
+
     def test_other_device_session_is_not_reused(self):
         p=resolve(self.h(['ego-std-235']));h=self.h(['ego-std-235']);h['session']={'devices':['umi'],'result':'complete','mcap_path':'umi.mcap'}
         rows={r['id']:r for r in evaluate({'health':h},p,'peripheral')}
@@ -83,5 +89,44 @@ class EgoRecordingTests(unittest.TestCase):
         self.assertFalse(result.get('error'))
         self.assertTrue(any(x['id']=='ACC-data_layout' and x['status']=='通过' for x in result['steps']))
         self.assertFalse(any('/umi/' in x or '/dex/' in x for x in fake.calls))
+        class UploadFake(Fake):
+            def call(self,path,body=None,method=None,timeout=30):
+                if path=='/api/v2/cloud/login/session':return {'authenticated':True,'account_id':1}
+                if path=='/api/v2/task-folders':return [{'path':'/data','file_count':1,'source_paths':['/data/test.mcap'],'collection_task_id':'123'}]
+                if path=='/api/v2/cloud/uploads/unified':
+                    self.upload_body=body
+                    return {'job_id':'upload-test','state':'complete','remote_task_ids':['remote-test']}
+                return super().call(path,body,method,timeout)
+        uploader=UploadFake()
+        with tempfile.TemporaryDirectory() as tmp,patch('umi_functional.Client',return_value=uploader),patch('umi_functional.validate_mcap',side_effect=ValueError('timestamp backwards')):
+            result=run({'host':'test','device_profile':{'family':'ego','slot':'ego-std-235'},'record_seconds':0,'test_upload':True},tmp)
+        rows={r['id']:r for r in result['steps']}
+        self.assertFalse(result.get('error'))
+        self.assertEqual(rows['ACC-record']['status'],'通过')
+        self.assertEqual(rows['ACC-data_layout']['status'],'待确认')
+        self.assertEqual(rows['ACC-upload']['status'],'通过')
+        self.assertFalse(uploader.upload_body['delete_after_upload'])
+        class AssignedFake(UploadFake):
+            def __init__(self):
+                super().__init__();self.task='assigned-folder'
+            def call(self,path,body=None,method=None,timeout=30):
+                if path=='/api/v2/task-folders':return [{'path':'/data','file_count':2,'source_paths':['/data/old.mcap','/data/test.mcap'],'collection_task_id':'123'}]
+                if path=='/api/v2/collection-task':
+                    if body is not None:raise AssertionError('Must not replace assigned task')
+                    return {'name':self.task,'storage_name':self.task,'source':'assigned',
+                            'assigned':{'task_id':'123','task_status':'open'}}
+                return super().call(path,body,method,timeout)
+        assigned=AssignedFake()
+        with tempfile.TemporaryDirectory() as tmp,patch('umi_functional.Client',return_value=assigned):
+            result=run({'host':'test','device_profile':{'family':'ego','slot':'ego-std-235'},'record_seconds':0,'test_upload':True},tmp)
+        self.assertFalse(result.get('error'))
+        self.assertEqual(result['assigned_task_id'],'123')
+        self.assertEqual(assigned.upload_body['paths'],['/data/test.mcap'])
+        self.assertTrue(any(r['id']=='ACC-upload' and r['status']=='通过' for r in result['steps']))
+        with tempfile.TemporaryDirectory() as tmp,patch('umi_functional.Client',return_value=AssignedFake()):
+            mismatch=run({'host':'test','device_profile':{'family':'ego','slot':'ego-std-235'},'record_seconds':0,'test_upload':True,'assigned_task_id':'999'},tmp)
+        self.assertIn('不一致',mismatch['error'])
+
+
 
 if __name__=='__main__':unittest.main()

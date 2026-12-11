@@ -7,10 +7,10 @@ from framework.livflow_flow import Flow, configuration
 pytestmark = [pytest.mark.device, pytest.mark.flow_guest]
 
 
-@pytest.fixture(scope='session')
-def guest_flow(pytestconfig):
+@pytest.fixture
+def guest_flow(pytestconfig, livflow_ui):
     config_path=os.environ.get('APP_PATROL_FLOW_CONFIG',str(Path(__file__).parents[1]/'config/patrol.json'))
-    return Flow(configuration(config_path),os.environ.get('ANDROID_UDID',''),pytestconfig.artifact_dir)
+    return Flow(configuration(config_path),os.environ.get('ANDROID_UDID',''),pytestconfig.artifact_dir, ui=livflow_ui)
 
 
 def guest_tasks(flow):

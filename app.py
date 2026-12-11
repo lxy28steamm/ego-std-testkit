@@ -1714,9 +1714,9 @@ class MainWindow(QMainWindow):
 
         self.app_patrol = AppPatrolPanel()
         self.orangepi = OrangePiPanel()
-        self.panels = [CheckupPanel(), CollectPanel(), BatchPanel(), WatchPanel(),
-                       BatteryPanel(), LogPanel(), ExportPanel(), self.app_patrol, self.orangepi, SerialPanel(), SrcPanel(), CmdPanel()]
-        self._advanced_start = self.panels.index(self.orangepi) + 1
+        self.panels = [self.orangepi, CollectPanel(), BatchPanel(), WatchPanel(),
+                       BatteryPanel(), LogPanel(), ExportPanel(), self.app_patrol, SerialPanel(), SrcPanel(), CmdPanel()]
+        self._advanced_start = self.panels.index(self.app_patrol) + 1
         for p in self.panels:
             title = getattr(p, "title", "")
             it = QListWidgetItem(title)
@@ -1932,7 +1932,46 @@ def main() -> None:
         QTimer.singleShot(300, w.refresh_device_status)
     if "--app-patrol" in sys.argv:
         QTimer.singleShot(0, w.app_patrol.refresh_devices)
-    sys.exit(app.exec())
+    def code_signature():
+        files = list(BASE.glob('*.py')) if 'BASE' in globals() else list(Path(__file__).parent.glob('*.py'))
+        files += list((Path(__file__).parent / 'app-test-framework').glob('framework/*.py'))
+        files += list((Path(__file__).parent / 'app-test-framework').glob('tests/*.py'))
+        return tuple(sorted((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in files if p.is_file()))
+
+    loaded_signature = code_signature()
+    update_timer = QTimer(w)
+    stable_signature = loaded_signature
+    def reload_when_idle():
+        nonlocal stable_signature
+        try:
+            current = code_signature()
+        except OSError:
+            return
+        if current == loaded_signature:
+            return
+        if current != stable_signature:
+            stable_signature = current
+            return
+        running = (w.app_patrol.busy or w.orangepi.busy
+                   or any(p.state() != QProcess.NotRunning for p in w.findChildren(QProcess))
+                   or any(t.isRunning() for t in w.findChildren(QThread)))
+        if running:
+            w.statusBar().showMessage('代码已更新，等待当前操作结束后自动重启加载')
+            return
+        update_timer.stop()
+        app.exit(75)
+    update_timer.timeout.connect(reload_when_idle)
+    update_timer.start(3000)
+    result = app.exec()
+    if result == 75:
+        import subprocess
+        selected = '--app-patrol' if w.stack.currentWidget() is w.app_patrol else '--orangepi' if w.stack.currentWidget() is w.orangepi else ''
+        args = [sys.executable, str(Path(__file__).resolve())]
+        if selected:
+            args.append(selected)
+        subprocess.Popen(args, cwd=str(Path(__file__).parent))
+        result = 0
+    sys.exit(result)
 
 
 if __name__ == "__main__":

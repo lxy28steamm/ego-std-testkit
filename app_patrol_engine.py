@@ -19,9 +19,11 @@ BASE = Path(__file__).resolve().parent
 RUNS = BASE / 'out/app-patrol'
 PREFIX = '@@APP_PATROL@@'
 MODES = {
+    'appium_smoke': ('LivFlow Appium 基础验证', 'tests/test_livflow_appium.py'),
     'selfcheck': ('框架自检', 'tests/test_config.py'),
     'smoke': ('LivFlow 基础自动巡检', 'tests/test_livflow_adb.py'),
     'preview': ('LivFlow 预览只读检查', 'tests/test_livflow_open_wifi.py'),
+    'release_176': ('LivFlow 176 设备入口', 'tests/test_livflow_176.py'),
     'flow_guest': ('游客模式与登录校验', 'tests/test_livflow_guest.py'),
     'flow_login': ('测试账号登录', 'tests/test_livflow_login.py'),
     'flow_usb': ('USB 相机空设备扫描', 'tests/test_livflow_usb.py'),
@@ -157,10 +159,16 @@ def run(mode, framework, serial, cancel_file, flow_config=None, allow_parameters
         args = [str(python), '-m', 'pytest', str(test), '-q', '-p', 'app_patrol_pytest_plugin',
                 '--artifact-dir', str(folder), '--html', str(folder / 'report.html'),
                 '--self-contained-html', '--junitxml', str(folder / 'junit.xml')]
+        if mode in ('appium_smoke', 'smoke', 'release_176') or mode.startswith('flow_'):
+            args += ['--app-config', str(root/'config/livflow.yaml')]
         if mode == 'flow_full':
             args[3:3] = [str(root / 'tests/test_config.py'), str(root / 'tests/test_livflow_guest.py'),str(root / 'tests/test_livflow_usb.py')]
+        if mode in ('flow_full', 'flow_all'):
+            args.append('--capture-first')
         if mode not in ('selfcheck','files'):
             args.append('--device')
+        if mode == 'release_176':
+            args.extend(['--release-230-build', '176', '-s'])
         if mode == 'smoke' or mode.startswith('flow_'):
             args.append('-s')
         if mode.startswith('flow_') and mode not in ('flow_all','flow_full'):
@@ -168,6 +176,9 @@ def run(mode, framework, serial, cancel_file, flow_config=None, allow_parameters
         env = os.environ.copy()
         env.update(PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1',
                    ANDROID_UDID=serial, PYTHONPATH=str(BASE))
+        no_proxy = env.get('NO_PROXY', env.get('no_proxy', ''))
+        env['NO_PROXY'] = ','.join(filter(None, (no_proxy, '127.0.0.1', 'localhost')))
+        env['no_proxy'] = env['NO_PROXY']
         if flow_config:
             env['APP_PATROL_FLOW_CONFIG'] = str(Path(flow_config).resolve())
         env['APP_PATROL_CANCEL_FILE'] = str(Path(cancel_file).resolve()) if cancel_file else ''

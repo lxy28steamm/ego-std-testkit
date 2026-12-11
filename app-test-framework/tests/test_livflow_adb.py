@@ -1,4 +1,4 @@
-"""LivFlow hardware smoke checks without an Appium server.
+"""LivFlow hardware smoke checks using Appium.
 
 Run only this file with --device and ANDROID_UDID explicitly set.
 Restarts LivFlow; never run during an active recording/upload.
@@ -6,7 +6,6 @@ Restarts LivFlow; never run during an active recording/upload.
 import os
 import hashlib
 import re
-import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -19,31 +18,22 @@ pytestmark = [pytest.mark.device, pytest.mark.smoke]
 
 
 class Android:
-    def __init__(self, serial):
-        self.serial = serial
+    def __init__(self, ui):
+        self.ui = ui
 
     def command(self, *args):
-        return subprocess.run(['adb', '-s', self.serial, *args],
-                              capture_output=True, check=True, timeout=45).stdout
+        return self.ui.adb(*args)
 
     def tree(self):
-        raw = self.command('exec-out', 'uiautomator', 'dump', '/dev/tty')
-        start, end = raw.find(b'<hierarchy'), raw.rfind(b'</hierarchy>')
-        if start < 0 or end < start:
-            raise RuntimeError('无法安全读取手机界面；当前设备未返回流式页面结构')
-        self.xml = raw[start:end+len(b'</hierarchy>')]
-        return ET.fromstring(self.xml)
+        root = self.ui.tree()
+        self.xml = ET.tostring(root, encoding='utf-8')
+        return root
 
     def labels(self):
         return [n.get('content-desc') or n.get('text', '') for n in self.tree().iter('node')]
 
     def tap(self, label):
-        for n in self.tree().iter('node'):
-            if n.get('content-desc') == label or n.get('text') == label:
-                x1, y1, x2, y2 = map(int, re.findall(r'\d+', n.get('bounds')))
-                self.command('shell', 'input', 'tap', str((x1+x2)//2), str((y1+y2)//2))
-                return
-        raise AssertionError(f'Missing control: {label}')
+        self.ui.tap(label)
 
     def wait_label(self, label):
         deadline = time.monotonic() + 20
@@ -54,16 +44,16 @@ class Android:
 
 
 @pytest.fixture
-def android(request, pytestconfig):
+def android(request, pytestconfig, livflow_ui):
     serial = os.environ.get('ANDROID_UDID')
     if not serial:
         pytest.fail('ANDROID_UDID must identify the intended test device')
-    device = Android(serial)
+    device = Android(livflow_ui)
     device.command('shell', 'am', 'force-stop', PACKAGE)
     device.command('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity')
     try:
         config_path = os.environ.get('APP_PATROL_FLOW_CONFIG', str(Path(__file__).parents[1] / 'config/patrol.json'))
-        flow = Flow(configuration(config_path), serial, pytestconfig.artifact_dir)
+        flow = Flow(configuration(config_path), serial, pytestconfig.artifact_dir, ui=livflow_ui)
         flow.item = request.node
         flow.prepare_login_form()
         device.wait_label('欢迎登录')

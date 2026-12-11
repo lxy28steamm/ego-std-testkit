@@ -161,6 +161,35 @@ def test_scan_taps_only_button_bound_to_single_identified_target(tmp_path):
     actual.adb.assert_called_once_with('shell','input','tap','450','450')
 
 
+def test_saved_wifi_password_does_not_pause(tmp_path):
+    flow = Flow(dict(wait_timeout=5), 'fake', tmp_path)
+    flow.ui = Mock()
+    flow.ui.tree.return_value = ET.fromstring(
+        '<hierarchy><node class="android.widget.EditText" password="true" text="••••••"/></hierarchy>')
+    flow.pause = Mock()
+    flow.note = Mock()
+    flow.ensure_wifi_password()
+    flow.pause.assert_not_called()
+    flow.ui.tree.return_value = ET.fromstring(
+        '<hierarchy><node class="android.widget.EditText" password="true" text=""/></hierarchy>')
+    flow.ensure_wifi_password()
+    flow.pause.assert_called_once()
+
+
+def test_scan_matches_second_serial_in_flutter_merged_list(tmp_path):
+    flow = Flow(dict(wait_timeout=5), 'fake', tmp_path)
+    ui = UI('fake')
+    ui.tree = Mock(return_value=ET.fromstring('''<hierarchy><node
+        content-desc="SN: OTHER456&#10;SN: TEST123" bounds="[0,0][1000,700]">
+        <node content-desc="连接设备" bounds="[100,100][800,200]"/>
+        <node content-desc="连接设备" bounds="[100,400][800,500]"/>
+        </node></hierarchy>'''))
+    ui.adb = Mock()
+    flow.ui = ui
+    flow.connect_discovered_device('TEST123')
+    ui.adb.assert_called_once_with('shell', 'input', 'tap', '450', '450')
+
+
 def test_bluetooth_service_discovery_failure_is_not_wifi_success(tmp_path):
     flow=Flow(dict(wait_timeout=5),'fake',tmp_path)
     flow.ui=Mock()
